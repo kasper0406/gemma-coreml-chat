@@ -48,10 +48,14 @@ final class ChatViewModel {
     private var eagerPrefill: EagerPrefillManager?
     private var generateTask: Task<Void, Never>?
     private var prefillDebounceTask: Task<Void, Never>?
+    private var generationID: UInt64 = 0
+    private var memoryWarningObserver: (any NSObjectProtocol)?
     private let genContext = GenerationContext()
 
     private func handleMemoryWarning() {
         Log.info("[Memory] Received memory warning")
+        prefillDebounceTask?.cancel()
+        prefillDebounceTask = nil
         if isGenerating {
             cancelGeneration()
             messages.append(ChatMessage(
@@ -146,15 +150,17 @@ final class ChatViewModel {
                 promptBudget: eng.promptBudget(reservingForReply: maxNewTokens)
             )
 
-            // Listen for memory warnings (view model lives for app lifetime)
-            NotificationCenter.default.addObserver(
-                forName: UIApplication.didReceiveMemoryWarningNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self else { return }
-                Task { @MainActor in
-                    self.handleMemoryWarning()
+            // Listen for memory warnings once (view model lives for app lifetime)
+            if memoryWarningObserver == nil {
+                memoryWarningObserver = NotificationCenter.default.addObserver(
+                    forName: UIApplication.didReceiveMemoryWarningNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        self.handleMemoryWarning()
+                    }
                 }
             }
 
@@ -182,19 +188,30 @@ final class ChatViewModel {
     }
 
     func cancelGeneration() {
+        generationID &+= 1
         generateTask?.cancel()
         generateTask = nil
         isGenerating = false
+        if !streamingText.isEmpty {
+            messages.append(ChatMessage(role: .assistant, content: streamingText))
+            streamingText = ""
+        }
+        genContext.reset()
+        Task { await eagerPrefill?.reset() }
     }
 
     func resetConversation() {
+        generationID &+= 1
+        generateTask?.cancel()
+        generateTask = nil
+        prefillDebounceTask?.cancel()
+        prefillDebounceTask = nil
         messages.removeAll()
         streamingText = ""
         contextTokenCount = 0
         generatedTokenCount = 0
+        prefillStatus = .idle
         isGenerating = false
-        generateTask?.cancel()
-        generateTask = nil
         genContext.reset()
         Task { await eagerPrefill?.reset() }
     }
@@ -204,6 +221,8 @@ final class ChatViewModel {
     private func startGeneration(userText: String) {
         guard let engine, let eagerPrefill, let tokenizer else { return }
 
+        generationID &+= 1
+        let myID = generationID
         isGenerating = true
         streamingText = ""
         generatedTokenCount = 0
@@ -227,6 +246,7 @@ final class ChatViewModel {
                     history: Array(history.dropLast()),  // history without the just-added user msg
                     systemPrompt: systemPrompt
                 )
+                guard !Task.isCancelled, self.generationID == myID else { return }
 
                 contextTokenCount = promptIDs.count
 
@@ -240,16 +260,20 @@ final class ChatViewModel {
                 )
 
                 for try await tokenID in stream {
-                    if Task.isCancelled { break }
+                    guard !Task.isCancelled, self.generationID == myID else { break }
 
                     if GemmaConfig.stopTokenIDs.contains(tokenID) { break }
                     genIDs.append(tokenID)
                     streamingText += textStream.push(tokenID)
                     generatedTokenCount = genIDs.count
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 failure = error
             }
+            guard !Task.isCancelled, self.generationID == myID else { return }
+
             // However generation ended, show what the stream still held.
             streamingText += textStream.finish()
 
@@ -268,7 +292,9 @@ final class ChatViewModel {
                 await eagerPrefill.seedFromGeneration(genContext)
             }
 
-            isGenerating = false
+            if self.generationID == myID {
+                isGenerating = false
+            }
         }
     }
 
@@ -295,6 +321,7 @@ final class ChatViewModel {
             )
 
             let status = await eagerPrefill.status
+            guard !Task.isCancelled, !isGenerating else { return }
             prefillStatus = status
         }
     }
