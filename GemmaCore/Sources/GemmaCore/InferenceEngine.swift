@@ -336,14 +336,31 @@ public struct InferenceEngine: Sendable {
         fromOffset: Int,
         kvState: KVCacheState
     ) async throws -> (logits: MLMultiArray?, kvState: KVCacheState) {
+        guard !ids.isEmpty else {
+            throw InferenceError.emptyPrompt
+        }
         let chunkSize = model.chunkSize
         let nReal = ids.count
         let nChunks = (nReal + chunkSize - 1) / chunkSize
+        let startChunk = max(0, fromOffset) / chunkSize
+
+        // Reusing a cache when chunk 0 must be re-run anyway (`0 < fromOffset < chunkSize`)
+        // saves no work, and reusing a cache whose sliding ring already evicted
+        // history before `resumePos` would silently drop sliding attention context.
+        // Fall back to a fresh full prefill in either case.
+        if fromOffset != 0 {
+            let resumePos = startChunk < nChunks ? startChunk * chunkSize : nReal - 1
+            let resumeStep = startChunk < nChunks ? chunkSize : 1
+            if fromOffset < 0 || startChunk == 0 || !kvState.canResume(at: resumePos, stepTokens: resumeStep) {
+                Log.info("[KV] Cannot reuse cache at offset \(fromOffset) (resumePos=\(resumePos)) — falling back to full prefill")
+                return try await fullPrefill(ids: ids)
+            }
+        }
+
         let paddedLen = nChunks * chunkSize
         let padded = ids + [Int32](repeating: GemmaConfig.padTokenID,
                                    count: paddedLen - nReal)
 
-        let startChunk = fromOffset / chunkSize
         let currentKV = try await model.grownToFit(kvState, needed: paddedLen)
         // The cache only guarantees its decode function is loaded; prefill for
         // the same size may still be cold when nothing had to grow.
