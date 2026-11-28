@@ -789,15 +789,22 @@ public final class CoreMLModel: @unchecked Sendable {
         guard !alreadyDone else { return }
 
         let start = CFAbsoluteTimeGetCurrent()
-        try autoreleasepool {
-            let scratch = try makeEmptyKVState(size: size)
-            _ = try decode(token: 0, position: 0, kvState: scratch)
-            if !isDecodeOnly {
-                _ = try prefill(
-                    tokens: [Int32](repeating: 0, count: chunkSize),
-                    startPosition: 0, logitsRow: 0, kvState: scratch
-                )
+        do {
+            try autoreleasepool {
+                let scratch = try makeEmptyKVState(size: size)
+                _ = try decode(token: 0, position: 0, kvState: scratch)
+                if !isDecodeOnly {
+                    _ = try prefill(
+                        tokens: [Int32](repeating: 0, count: chunkSize),
+                        startPosition: 0, logitsRow: 0, kvState: scratch
+                    )
+                }
             }
+        } catch {
+            cacheLock.lock()
+            specializedSizes.remove(size)
+            cacheLock.unlock()
+            throw error
         }
         Log.info("[CoreML] Specialized size \(size) in \(String(format: "%.1f", CFAbsoluteTimeGetCurrent() - start))s")
     }

@@ -157,7 +157,7 @@ struct GemmaChatCLI {
 
             // Check if we can reuse KV cache from the previous turn
             let (existingKV, prefillOffset) = resolveKVReuse(
-                promptIDs: promptIDs, context: genContext
+                promptIDs: promptIDs, context: genContext, chunkSize: model.chunkSize
             )
 
             // Generate
@@ -215,10 +215,10 @@ struct GemmaChatCLI {
     /// existing KV state and the offset to resume prefilling from.
     /// Otherwise returns `(nil, 0)` for a full prefill from scratch.
     static func resolveKVReuse(
-        promptIDs: [Int32], context: GenerationContext
+        promptIDs: [Int32], context: GenerationContext, chunkSize: Int
     ) -> (KVCacheState?, Int) {
-        guard let kv = context.kvState else { return (nil, 0) }
-        let cached = context.cachedTokens
+        let (cached, maybeKV) = context.snapshot()
+        guard let kv = maybeKV else { return (nil, 0) }
         guard !cached.isEmpty, cached.count <= promptIDs.count else {
             Log.info("[KV] No reusable prefix (cached=\(cached.count), prompt=\(promptIDs.count))")
             return (nil, 0)
@@ -226,7 +226,8 @@ struct GemmaChatCLI {
 
         // Find the longest common prefix. BPE round-trips (decode → re-encode
         // via chat template) can change tokens at turn boundaries, so we
-        // fall back to a partial match rather than throwing out the cache.
+        // fall back to a partial match rather than throwing out the cache —
+        // provided the sliding ring still retains the history needed to resume.
         var matchLen = 0
         for i in 0..<cached.count {
             if cached[i] != promptIDs[i] { break }
@@ -234,6 +235,14 @@ struct GemmaChatCLI {
         }
         guard matchLen > 0 else {
             Log.info("[KV] Prefix mismatch at position 0 — full prefill (cached[0]=\(cached[0]) prompt[0]=\(promptIDs[0]))")
+            return (nil, 0)
+        }
+        let nChunks = (promptIDs.count + chunkSize - 1) / chunkSize
+        let startChunk = matchLen / chunkSize
+        let resumePos = startChunk < nChunks ? startChunk * chunkSize : promptIDs.count - 1
+        let resumeStep = startChunk < nChunks ? chunkSize : 1
+        guard startChunk > 0, kv.canResume(at: resumePos, stepTokens: resumeStep) else {
+            Log.info("[KV] Prefix match (\(matchLen) tokens) cannot safely resume at pos \(resumePos) — full prefill")
             return (nil, 0)
         }
         if matchLen < cached.count {

@@ -149,6 +149,32 @@ public final class KVCacheState: @unchecked Sendable {
         }
     }
 
+    /// Whether this cache still holds the sliding-ring history needed to resume
+    /// a step of `stepTokens` tokens at `position`.
+    ///
+    /// A step at `position` overwrites `stepTokens` ring slots and attends back
+    /// across the sliding window (``GemmaConfig/slidingWindow``). If later tokens
+    /// from a previous turn already wrapped the ring and evicted any position in
+    /// that lookback, resuming here would silently mask those positions out; the
+    /// caller must re-prefill from scratch into a fresh cache instead.
+    public func canResume(
+        at position: Int,
+        stepTokens: Int = 1,
+        window: Int = GemmaConfig.slidingWindow
+    ) -> Bool {
+        guard !ring.isEmpty, position >= 0, position <= size else { return false }
+        guard position > 0 else { return true }
+        let lookback = max(0, min(window - 1, ring.count - stepTokens))
+        let firstNeeded = max(0, position - lookback)
+        let length = ring.count
+        for p in firstNeeded..<position {
+            if ring[p % length] != Int32(p) {
+                return false
+            }
+        }
+        return true
+    }
+
     /// The reusable buffers and feature providers for `phase`.
     func step(
         _ phase: CoreMLModel.Phase, io: CoreMLModel.PhaseIO, headIO: CoreMLModel.HeadIO
