@@ -8,6 +8,7 @@
 
 import CoreML
 import Foundation
+import Synchronization
 
 /// Errors raised during inference.
 public enum InferenceError: Error, LocalizedError {
@@ -32,20 +33,62 @@ public enum InferenceError: Error, LocalizedError {
 /// ``KVCacheState`` is the live cache — the same object the generation decoded
 /// into — so `cachedTokens` and it must be dropped together; that is what
 /// ``reset()`` is for.
-public final class GenerationContext: @unchecked Sendable {
+public final class GenerationContext: Sendable {
+    private struct State: Sendable {
+        var cachedTokens: [Int32] = []
+        var kvState: KVCacheState?
+        var epoch: UInt64 = 0
+    }
+
+    private let state = Mutex(State())
+
     /// Token sequence currently represented in the KV cache (prompt + generated).
-    public internal(set) var cachedTokens: [Int32] = []
+    public var cachedTokens: [Int32] {
+        state.withLock { $0.cachedTokens }
+    }
 
     /// KV cache state after the last generation.
-    public internal(set) var kvState: KVCacheState?
+    public var kvState: KVCacheState? {
+        state.withLock { $0.kvState }
+    }
 
     public init() {}
+
+    /// Atomically read `cachedTokens` and `kvState` together so a concurrent
+    /// generation or reset cannot expose a mismatched pair.
+    public func snapshot() -> (cachedTokens: [Int32], kvState: KVCacheState?) {
+        state.withLock { ($0.cachedTokens, $0.kvState) }
+    }
 
     /// Discard cached state (e.g., on conversation reset). The next generation
     /// allocates a fresh cache.
     public func reset() {
-        cachedTokens = []
-        kvState = nil
+        state.withLock {
+            $0.epoch &+= 1
+            $0.cachedTokens = []
+            $0.kvState = nil
+        }
+    }
+
+    /// Claim the context for a new generation, clearing any prior state before
+    /// its cache is mutated in place and returning an epoch token.
+    func beginGeneration() -> UInt64 {
+        state.withLock {
+            $0.epoch &+= 1
+            $0.cachedTokens = []
+            $0.kvState = nil
+            return $0.epoch
+        }
+    }
+
+    /// Store post-generation state if no reset or newer generation has
+    /// superseded `epoch`.
+    func commit(cachedTokens: [Int32], kvState: KVCacheState, epoch: UInt64) {
+        state.withLock {
+            guard $0.epoch == epoch else { return }
+            $0.cachedTokens = cachedTokens
+            $0.kvState = kvState
+        }
     }
 }
 
@@ -92,14 +135,19 @@ public struct InferenceEngine: Sendable {
         context: GenerationContext? = nil,
         respectStopTokens: Bool = true
     ) -> AsyncThrowingStream<Int32, Error> {
-        AsyncThrowingStream { continuation in
-            Task.detached { [self] in
+        let epoch = context?.beginGeneration()
+        return AsyncThrowingStream { continuation in
+            let task = Task { [self] in
                 do {
+                    try Task.checkCancellation()
                     let genStart = CFAbsoluteTimeGetCurrent()
                     // Never cut the prompt here: a suffix loses the chat
                     // template's framing. Callers fit the conversation with
                     // `GemmaTokenizer.encodeChatPrompt(history:systemPrompt:budget:)`.
                     let ids = promptIDs
+                    guard !ids.isEmpty else {
+                        throw InferenceError.emptyPrompt
+                    }
                     guard ids.count <= maxPromptTokens else {
                         throw InferenceError.promptTooLong(tokens: ids.count, limit: maxPromptTokens)
                     }
@@ -124,6 +172,7 @@ public struct InferenceEngine: Sendable {
                         if let prefillLogits {
                             currentLogits = prefillLogits
                         } else {
+                            try Task.checkCancellation()
                             // All chunks were already prefilled. Run a single
                             // decode step with the last token to get logits.
                             currentLogits = try model.decode(
@@ -135,11 +184,12 @@ public struct InferenceEngine: Sendable {
                     } else {
                         (currentLogits, currentKV) = try await self.fullPrefill(ids: ids)
                     }
+                    try Task.checkCancellation()
                     let prefillTime = CFAbsoluteTimeGetCurrent() - prefillStart
                     Log.info("[Perf] Prefill done: \(String(format: "%.2f", prefillTime))s")
 
                     // --- Decode Loop ---
-                    let maxSteps = min(maxNewTokens, model.effectiveMaxSeqLen - nReal)
+                    let maxSteps = max(0, min(maxNewTokens, model.effectiveMaxSeqLen - nReal))
 
                     // Size the cache once for the prompt plus a modest amount
                     // of generation (see `decodeCacheHeadroom`) instead of
@@ -150,13 +200,16 @@ public struct InferenceEngine: Sendable {
                         model.effectiveMaxSeqLen
                     )
                     currentKV = try await model.grownToFit(currentKV, needed: targetCacheSize)
+                    try Task.checkCancellation()
 
                     var totalSampleTime = 0.0
                     var totalDecodeTime = 0.0
                     var decodeSteps = 0
                     var generatedIDs: [Int32] = []
+                    var committedContext = false
 
                     for step in 0..<maxSteps {
+                        if Task.isCancelled { break }
                         let sampleStart = CFAbsoluteTimeGetCurrent()
                         let nextID = Sampling.sampleNextToken(
                             logits: currentLogits,
@@ -166,15 +219,30 @@ public struct InferenceEngine: Sendable {
                         let sampleTime = CFAbsoluteTimeGetCurrent() - sampleStart
                         totalSampleTime += sampleTime
 
-                        continuation.yield(nextID)
+                        if respectStopTokens && GemmaConfig.stopTokenIDs.contains(nextID) {
+                            // Commit before yielding the stop token: consumers
+                            // immediately `break` out of the stream on stop
+                            // tokens (firing `onTermination`) and read `context`.
+                            if !Task.isCancelled, let epoch {
+                                context?.commit(
+                                    cachedTokens: Array(ids.prefix(nReal)) + generatedIDs,
+                                    kvState: currentKV,
+                                    epoch: epoch
+                                )
+                            }
+                            committedContext = true
+                            continuation.yield(nextID)
+                            break
+                        }
 
-                        if respectStopTokens && GemmaConfig.stopTokenIDs.contains(nextID) { break }
+                        continuation.yield(nextID)
                         if Task.isCancelled { break }
 
                         let position = Int32(nReal + step)
                         currentKV = try await model.grownToFit(
                             currentKV, needed: Int(position) + 1
                         )
+                        if Task.isCancelled { break }
 
                         // Safety: the cache size is clamped to what the model
                         // actually loaded, so a long conversation can reach
@@ -213,19 +281,27 @@ public struct InferenceEngine: Sendable {
                     let tokPerSec = decodeSteps > 0 ? Double(decodeSteps) / totalDecodeTime : 0
                     Log.info("[Perf] Done: \(decodeSteps) tokens in \(String(format: "%.1f", totalTime))s (prefill=\(String(format: "%.1f", prefillTime))s, decode=\(String(format: "%.1f", totalDecodeTime))s, sample=\(String(format: "%.2f", totalSampleTime))s) \(String(format: "%.2f", tokPerSec)) tok/s")
 
-                    // Save state for cross-turn KV reuse
-                    context?.cachedTokens = Array(ids.prefix(nReal)) + generatedIDs
-                    context?.kvState = currentKV
+                    // Save state for cross-turn KV reuse unless cancelled
+                    if !committedContext, !Task.isCancelled, let epoch {
+                        context?.commit(
+                            cachedTokens: Array(ids.prefix(nReal)) + generatedIDs,
+                            kvState: currentKV,
+                            epoch: epoch
+                        )
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
                     continuation.finish()
                 } catch {
-                    // Predictions mutate the KV caches in place, so a run that
-                    // died part-way leaves them ahead of `cachedTokens`. Drop
-                    // the context so the next turn re-prefills against a fresh
-                    // cache instead of trusting a half-written one.
-                    context?.reset()
+                    // `beginGeneration()` already cleared `context` for our
+                    // epoch, so a failed run never leaves a half-written cache
+                    // exposed — and never clobbers a newer generation's context.
                     Log.info("Inference error: \(error)")
                     continuation.finish(throwing: error)
                 }
+            }
+            continuation.onTermination = { @Sendable _ in
+                task.cancel()
             }
         }
     }
@@ -277,6 +353,7 @@ public struct InferenceEngine: Sendable {
         let chunksToProcess = nChunks - startChunk
 
         for chunkIdx in startChunk..<nChunks {
+            try Task.checkCancellation()
             let chunkStart = CFAbsoluteTimeGetCurrent()
             let start = chunkIdx * chunkSize
             let chunkTokens = Array(padded[start..<(start + chunkSize)])
